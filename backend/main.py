@@ -20,13 +20,32 @@ MAX_BYTES = 20 * 1024 * 1024
 
 @asynccontextmanager
 async def lifespan(app):
-    store.init()
-    yield
+    store.open_pool()
+    try:
+        store.init()
+        yield
+    finally:
+        store.close_pool()
 
 app = FastAPI(title="PreKaur AI moderation", version="0.1.0", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=os.getenv("FRONTEND_ORIGIN","http://localhost:3000").split(","),
                    allow_methods=["GET","POST"], allow_headers=["Content-Type"])
 app.mount("/media", StaticFiles(directory=MEDIA), name="media")
+
+@app.middleware("http")
+async def request_timing(request, call_next):
+    import time
+    started = time.perf_counter()
+    response = await call_next(request)
+    elapsed = time.perf_counter() - started
+    logging.info(
+        "REQUEST TIMING %s %s %.3fs",
+        request.method,
+        request.url.path,
+        elapsed,
+    )
+    return response
+
 
 class TextInput(BaseModel):
     text: str = Field(min_length=1,max_length=5000)
@@ -170,20 +189,64 @@ async def create_post(tasks: BackgroundTasks, caption: str = Form(...), file: Up
 
 @app.get("/api/v1/posts")
 def posts(view: str = "feed", q: str = ""):
-    rows = store.execute("""SELECT p.*,m.payload FROM posts p JOIN moderation_results m ON p.result_id=m.id
-        WHERE m.decision='safe' ORDER BY p.created_at DESC LIMIT 200""",fetch=True)
-    hidden = {r["post_id"] for r in store.execute("SELECT post_id FROM reports",fetch=True)}
+    rows = store.execute("""
+        WITH candidates AS (
+            SELECT p.*, m.payload
+            FROM posts p
+            JOIN moderation_results m ON p.result_id = m.id
+            WHERE m.decision = 'safe'
+            ORDER BY p.created_at DESC
+            LIMIT 200
+        )
+        SELECT
+            c.*,
+            (SELECT COUNT(*) FROM likes l
+             WHERE l.post_id = c.id) AS likes,
+            CASE WHEN EXISTS (
+                SELECT 1 FROM likes l
+                WHERE l.post_id = c.id AND l.profile_id = ?
+            ) THEN 1 ELSE 0 END AS liked,
+            (SELECT COUNT(*) FROM comments cm
+             WHERE cm.post_id = c.id) AS comments,
+            (SELECT COUNT(*) FROM feed_events fe
+             WHERE fe.post_id = c.id AND fe.kind = 'like') AS feed_weight,
+            CASE WHEN EXISTS (
+                SELECT 1 FROM reports r
+                WHERE r.post_id = c.id
+            ) THEN 1 ELSE 0 END AS hidden
+        FROM candidates c
+    """, ("local",), fetch=True)
+
     out = []
-    signals = store.execute("SELECT post_id,COUNT(*) AS n FROM feed_events WHERE kind='like' GROUP BY post_id",fetch=True)
-    weights = {r["post_id"]:r["n"] for r in signals}
-    if view == "feed":
-        rows.sort(key=lambda p:(weights.get(p["id"],0),p["created_at"]),reverse=True)
+
     for p in rows:
-        if p["id"] in hidden or q.lower() not in p["caption"].lower(): continue
-        likes = store.execute("SELECT profile_id FROM likes WHERE post_id=?",(p["id"],),True)
-        comments = store.execute("SELECT id FROM comments WHERE post_id=?",(p["id"],),True)
-        out.append({**p,"result":json.loads(p["payload"]),"likes":len(likes),
-                    "liked":any(r["profile_id"]=="local" for r in likes),"comments":len(comments)})
+        if p["hidden"] or q.lower() not in p["caption"].lower():
+            continue
+
+        out.append({
+            "id": p["id"],
+            "author_id": p["author_id"],
+            "caption": p["caption"],
+            "media_url": p["media_url"],
+            "media_type": p["media_type"],
+            "result_id": p["result_id"],
+            "created_at": p["created_at"],
+            "result": json.loads(p["payload"]),
+            "likes": p["likes"],
+            "liked": bool(p["liked"]),
+            "comments": p["comments"],
+            "_feed_weight": p["feed_weight"],
+        })
+
+    if view == "feed":
+        out.sort(
+            key=lambda p: (p["_feed_weight"], p["created_at"]),
+            reverse=True
+        )
+
+    for post in out:
+        post.pop("_feed_weight", None)
+
     return out
 
 def require_post(post_id):

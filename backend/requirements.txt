@@ -7,4 +7,4 @@ httpx==0.29.0
 python-dotenv==1.2.4
 opencv-python-headless==4.14.0.94
 pytesseract==0.3.13
-psycopg[binary]==3.3.10
+psycopg[binary,pool]==3.3.10
