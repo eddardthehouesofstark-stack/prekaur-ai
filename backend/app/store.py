@@ -7,8 +7,12 @@ from datetime import datetime, timezone
 from contextlib import contextmanager
 from pathlib import Path
 
-DSN = os.getenv("DATABASE_URL", "")
 ROOT = Path(__file__).resolve().parent.parent
+
+from dotenv import load_dotenv
+load_dotenv(ROOT / ".env")
+
+DSN = os.getenv("DATABASE_URL", "")
 LOCAL = ROOT / "prekaur.sqlite3"
 
 def uid(): return str(uuid.uuid4())
