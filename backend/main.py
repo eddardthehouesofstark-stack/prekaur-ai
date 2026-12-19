@@ -11,7 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from app import store
-from app.moderation import analyze, analyze_video, decide
+from app.moderation import analyze, analyze_async, analyze_video
 
 logging.basicConfig(level=logging.INFO)
 MEDIA = Path(__file__).resolve().parent / "media"
@@ -59,33 +59,36 @@ def combine(results):
     categories = {}
     for r in results:
         for c in r["categories"]:
-            categories[c["name"]] = max(categories.get(c["name"],0),c["confidence"])
+            categories[c["name"]] = c["confidence"]
     rows = [{"name":k,"confidence":v} for k,v in categories.items()]
-    failed = any("could not be completed" in r["explanation"] or "A model failed" in r["explanation"] for r in results)
-    decision = "review" if failed else decide(rows)
+    failed = any(r.get("status") == "unavailable" or "could not be completed" in r["explanation"] or "A model failed" in r["explanation"] for r in results)
+    decision = "review" if failed else max((r["decision"] for r in results), key={"safe":0,"review":1,"unsafe":2}.get)
     return {"decision":decision,"categories":rows,
             "explanation": "Analysis could not be completed. Content is held for review." if failed else
               {"safe":"No model category crossed the review threshold.","review":"Content requires further review.","unsafe":"Content crossed the blocking threshold."}[decision],
             "model_version":" + ".join(dict.fromkeys(r["model_version"] for r in results)),
-            "processing_time_ms":sum(r["processing_time_ms"] for r in results),"status":"completed"}
+            "processing_time_ms":sum(r["processing_time_ms"] for r in results),"status":"unavailable" if failed else "completed"}
 
 @app.get("/api/v1/health")
 def health(): return {"status":"ok"}
 
 @app.get("/api/v1/models")
 def models():
-    from app.moderation import TEXT_MODEL, IMAGE_MODEL, TEXT_REVISION, IMAGE_REVISION, REVIEW, BLOCK
-    return {"text":{"id":TEXT_MODEL,"revision":TEXT_REVISION},"image":{"id":IMAGE_MODEL,"revision":IMAGE_REVISION},
+    from app.moderation import TEXT_MODEL, IMAGE_MODEL, REVIEW, BLOCK
+    return {"text":{"id":TEXT_MODEL,"provider":"groq"},"image":{"id":IMAGE_MODEL,"provider":"groq"},
             "thresholds":{"review":REVIEW,"block":BLOCK}}
 
 @app.post("/api/v1/moderate/text")
-def moderate_text(body: TextInput):
-    return store.save_result(analyze("text",body.text))
+async def moderate_text(body: TextInput):
+    return store.save_result(await analyze_async("text",body.text))
 
 @app.post("/api/v1/moderate/image")
 async def moderate_image(file: UploadFile = File(...)):
     image = image_from(await read_file(file))
-    return store.save_result(analyze("image",image))
+    try:
+        return store.save_result(await analyze_async("image",image))
+    finally:
+        image.close()
 
 def update_result(result_id, result):
     result = {**result,"id":result_id}
@@ -151,8 +154,10 @@ async def create_post(tasks: BackgroundTasks, caption: str = Form(...), file: Up
         path = temporary_video(data,file)
         result = pending_result()
     else:
-        results = [analyze("text",caption)]
-        if data is not None: results.append(analyze("image",image_from(data)))
+        results = [await analyze_async("text",caption)]
+        if data is not None:
+            with image_from(data) as image:
+                results.append(await analyze_async("image",image))
         result = store.save_result(combine(results))
         if result["decision"] == "safe" and data is not None:
             filename = post_id + ".png"
@@ -256,9 +261,11 @@ def analyzer():
     weights = {"severe_toxic":1.0,"threat":1.0,"identity_hate":.9,"nsfw":.9,"toxic":.7,"insult":.6,"obscene":.5}
     risks = []
     for row in rows:
-        flagged = [c for c in json.loads(row["payload"])["categories"] if c["confidence"] >= REVIEW]
+        flagged = [c for c in json.loads(row["payload"])["categories"]
+                   if (c["confidence"] is None and row["decision"] != "safe") or
+                      (c["confidence"] is not None and c["confidence"] >= REVIEW)]
         for c in flagged: categories[c["name"]] = categories.get(c["name"],0)+1
-        risk = max((weights.get(c["name"],.75)*c["confidence"] for c in flagged),default=0)
+        risk = max((weights.get(c["name"],.75)*(c["confidence"] if c["confidence"] is not None else 1) for c in flagged),default=0)
         if row["decision"] == "review" and not flagged: risk = .5
         risks.append(risk)
     repeated = sum(n-1 for n in categories.values() if n>1)

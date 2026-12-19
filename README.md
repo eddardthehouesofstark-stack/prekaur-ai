@@ -7,7 +7,7 @@ A local MVP for exploring AI-assisted social content moderation. The Next.js int
 ## What works
 
 - Responsive landing page, moderation lab, feed, explore, post creation and local profile.
-- Real lazy-loaded Hugging Face text and image classifiers. Model failures hold content for review.
+- Hosted Groq text and image assessments. Unavailable or incomplete assessments hold content for review.
 - Video frame sampling with OpenCV, OCR with Tesseract, and background processing with result polling. Audio is outside scope.
 - Persistent likes, comments, reports, appeals, notifications and moderation history for a single local demo member.
 - Feed filtering and a reset that clears recommendation events while preserving posts.
@@ -15,7 +15,7 @@ A local MVP for exploring AI-assisted social content moderation. The Next.js int
 
 ## Run locally
 
-Requirements include Node.js 20 or newer, Python 3.11, and the Tesseract executable for video OCR. OpenCV wheels include video decoding support on common platforms. Install FFmpeg if your environment needs additional codecs.
+Requirements include Node.js 20 or newer and Python 3.11. The existing video path also uses Tesseract and OpenCV.
 
 In one terminal, from the repository root
 
@@ -34,13 +34,13 @@ npm install
 npm run dev
 ```
 
-Open http://localhost:3000. The first analysis downloads model weights and may take several minutes. Model inference runs on CPU and requires substantial memory. If Tesseract is not on PATH, add its installation directory to the process PATH before running video analysis. For this workspace, the local installation is in `.runtime/tesseract-local`.
+Open http://localhost:3000. Configure the backend using `backend/.env.example` as the template. Hosted inference requires a Groq account and available model quota. See [hosted moderation](docs/hosted-moderation.md) for configuration and limitations.
 
 ## Configuration
 
 Set environment variables in the process environment. `.env.example` lists the available values. Set `NEXT_PUBLIC_API_URL` in the frontend environment before building. Set `FRONTEND_ORIGIN` to the frontend origin for browser requests. Set `DATABASE_URL` to a Supabase PostgreSQL connection string to use PostgreSQL. Without it, data is stored in `backend/prekaur.sqlite3`. The schema is initialized on startup and is also provided in `database/`.
 
-The current media store is local disk. This needs a persistent storage integration before using an ephemeral hosting environment. Model revisions can be pinned with `TEXT_MODEL_REVISION` and `IMAGE_MODEL_REVISION`. Thresholds are configurable with `MODERATION_REVIEW_THRESHOLD` and `MODERATION_BLOCK_THRESHOLD`.
+The current media store is local disk. This needs a persistent storage integration before using an ephemeral hosting environment. Hosted model IDs are configurable through the backend environment.
 
 ## Verification
 
@@ -52,7 +52,7 @@ Set-Location ../backend
 ./.venv/Scripts/python.exe -m pytest tests
 ```
 
-The automated API tests use explicit test doubles for inference. They verify application behavior and do not establish model accuracy. Run the live moderation lab to verify inference on your machine. From `backend`, `python smoke_models.py` exercises real text and image inference, and `python smoke_video.py` exercises video sampling and OCR. The smoke tests require model downloads on first use and Tesseract for video.
+The automated API tests use mocked inference and HTTP responses. They verify application behavior and do not establish model accuracy. From `backend`, `python smoke_models.py` makes live hosted text and image requests. The optional video smoke test also consumes hosted quota and requires Tesseract.
 
 ## Demo sequence
 
@@ -66,8 +66,8 @@ The automated API tests use explicit test doubles for inference. They verify app
 
 ## Scope and limitations
 
-This is a single-member local demonstration. Authentication, moderator authorization, multi-user following, Supabase Storage, and production deployment are not implemented. The app is not ready for public use. The current models cover toxicity and visual NSFW classification. They do not reliably cover violence, self-harm, drugs, scams, or all forms of harassment. Scores are uncalibrated model outputs. Review the model cards and the evaluation notes before use.
+This is a single-member demonstration. Authentication, moderator authorization, multi-user following, Supabase Storage, and production deployment are not implemented. The app is not ready for public use. Hosted model judgments can be wrong, and the vision model is a general-purpose model. No calibrated confidence scores are available. Review the evaluation notes before use.
 
 ## Deployment preparation
 
-The frontend can be built on Vercel and the API can run on Render. A production deployment requires a reviewed access model, persistent media storage, an appropriate model-serving machine, and a durable job queue. The in-process video tasks here do not survive a restart. No cloud resources have been created.
+The frontend can be built on Vercel and the API can run on Render. The Render commands are in [hosted moderation](docs/hosted-moderation.md). Persistent media storage and durable background jobs remain outstanding. No cloud resources have been created.

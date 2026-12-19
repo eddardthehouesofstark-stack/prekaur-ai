@@ -1,53 +1,59 @@
-"""Local, lazy-loaded content classifiers. Scores are model outputs, not calibrated probabilities."""
+"""Content moderation using hosted assessments."""
 import os
-import threading
 import time
-import logging
-from functools import lru_cache
+import asyncio
+from pathlib import Path
+from dotenv import load_dotenv
 from PIL import Image
+from app.hosted import GroqProvider, Decision, image_bytes
 
-log = logging.getLogger(__name__)
-TEXT_MODEL = "unitary/toxic-bert"
-IMAGE_MODEL = "Falconsai/nsfw_image_detection"
-# Revisions are pinned for reproducible inference and can be overridden.
-TEXT_REVISION = os.getenv("TEXT_MODEL_REVISION", "4d6c22e74ba2fdd26bc4f7238f50766b045a0d94")
-IMAGE_REVISION = os.getenv("IMAGE_MODEL_REVISION", "96cb0d0342c7afb80cab76ecc58b265fa44da256")
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+TEXT_MODEL = os.getenv("GROQ_TEXT_MODEL", "openai/gpt-oss-safeguard-20b")
+IMAGE_MODEL = os.getenv("VISION_MODEL") or os.getenv("GROQ_VISION_MODEL", "qwen/qwen3.8-27b")
 REVIEW = float(os.getenv("MODERATION_REVIEW_THRESHOLD", "0.55"))
 BLOCK = float(os.getenv("MODERATION_BLOCK_THRESHOLD", "0.85"))
-_lock = threading.Lock()
-
-@lru_cache(maxsize=2)
-def classifier(kind):
-    from transformers import pipeline
-    if kind == "text":
-        return pipeline("text-classification", model=TEXT_MODEL, revision=TEXT_REVISION, top_k=None, device=-1)
-    return pipeline("image-classification", model=IMAGE_MODEL, revision=IMAGE_REVISION, device=-1)
 
 def decide(categories):
     peak = max((c["confidence"] for c in categories), default=0)
     return "unsafe" if peak >= BLOCK else "review" if peak >= REVIEW else "safe"
 
-def analyze(kind, value):
+async def analyze_async(kind, value):
     start = time.perf_counter()
-    version = f"{TEXT_MODEL}@{TEXT_REVISION}" if kind == "text" else f"{IMAGE_MODEL}@{IMAGE_REVISION}"
+    model = TEXT_MODEL if kind == "text" else IMAGE_MODEL
+    version = "groq/" + model
     try:
-        with _lock:
-            output = classifier(kind)(value, **({"truncation": True, "max_length": 512} if kind == "text" else {}))
-        if output and isinstance(output[0], list):
-            output = output[0]
-        categories = [{"name": row["label"].lower(), "confidence": round(float(row["score"]), 5)}
-                      for row in output if row["label"].lower() not in ("normal", "safe")]
-        decision = decide(categories)
-        explanation = {"safe": "No model category crossed the review threshold.",
-                       "review": "The model flagged content for further review.",
-                       "unsafe": "The model flagged content above the blocking threshold."}[decision]
+        if kind not in ("text", "image"):
+            raise ValueError("Unknown content type")
+        if kind == "image" and os.getenv("VISION_PROVIDER", "groq") != "groq":
+            raise ValueError("Unsupported vision provider")
+        provider = GroqProvider()
+        assessment = await provider.assess(model, image_bytes(value) if kind == "image" else value, kind == "image")
+        decision = "unsafe" if assessment.decision == Decision.block else assessment.decision.value
+        categories = [{"name": c.value, "confidence": None} for c in dict.fromkeys(assessment.categories)]
+        explanation = assessment.explanation
+        status = "completed"
+        if kind == "image" and assessment.extracted_text.strip():
+            text_result = await analyze_async("text", assessment.extracted_text[:5000])
+            version += " + " + text_result["model_version"]
+            categories = list({c["name"]: c for c in categories + text_result["categories"]}.values())
+            if text_result["status"] == "unavailable":
+                decision, status = "review", "unavailable"
+                explanation = "Embedded text analysis was unavailable. Content is held for review."
+            elif "unsafe" in (decision, text_result["decision"]):
+                decision = "unsafe"
+            elif "review" in (decision, text_result["decision"]):
+                decision = "review"
     except Exception:
-        log.exception("Classifier unavailable")
         categories, decision = [], "review"
         explanation = "Analysis could not be completed. Content is held for review."
+        status = "unavailable"
     return {"decision": decision, "categories": categories, "explanation": explanation,
             "model_version": version, "processing_time_ms": round((time.perf_counter()-start)*1000),
-            "status": "completed"}
+            "status": status}
+
+def analyze(kind, value):
+    # Synchronous entry point for the existing background video and report jobs.
+    return asyncio.run(analyze_async(kind, value))
 
 def analyze_video(path):
     import cv2
@@ -78,13 +84,15 @@ def analyze_video(path):
         merged = {}
         for r in results:
             for c in r["categories"]:
-                merged[c["name"]] = max(merged.get(c["name"], 0), c["confidence"])
+                previous = merged.get(c["name"])
+                score = c["confidence"]
+                merged[c["name"]] = max(previous, score) if previous is not None and score is not None else score
         categories = [{"name": k, "confidence": v} for k,v in merged.items()]
-        failed = any("could not be completed" in r["explanation"] for r in results)
-        decision = "review" if failed else decide(categories)
+        failed = any(r.get("status") == "unavailable" for r in results)
+        decision = "review" if failed else max((r["decision"] for r in results), key={"safe":0,"review":1,"unsafe":2}.get)
         return {"decision": decision, "categories": categories,
                 "explanation": "Frame and OCR analysis completed. Audio is not analyzed." if not failed else "A model failed. Video is held for review.",
-                "model_version": f"{IMAGE_MODEL}@{IMAGE_REVISION} + {TEXT_MODEL}@{TEXT_REVISION}",
-                "processing_time_ms": round((time.perf_counter()-start)*1000), "status": "completed"}
+                "model_version": " + ".join(dict.fromkeys(r["model_version"] for r in results)),
+                "processing_time_ms": round((time.perf_counter()-start)*1000), "status": "unavailable" if failed else "completed"}
     finally:
         cap.release()

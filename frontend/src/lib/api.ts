@@ -1,5 +1,5 @@
 export const API = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
-export type Category = { name: string; confidence: number };
+export type Category = { name: string; confidence: number | null };
 export type Result = { id: string; decision: 'safe'|'review'|'unsafe'; categories: Category[]; explanation: string; model_version: string; processing_time_ms: number; status: string };
 export type Post = { id: string; caption: string; media_url: string | null; media_type: string | null; created_at: string; result: Result; likes: number; liked: boolean; comments: number };
 export async function request<T>(path: string, options?: RequestInit): Promise<T> {

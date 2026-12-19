@@ -7,7 +7,7 @@ export function ResultView({ result }: { result: Result }) {
   return <div className="result-view" aria-live="polite">
     <div className={'decision '+result.decision}>{result.decision}</div>
     <p>{result.explanation}</p>
-    {result.categories.length > 0 && <ul className="category-list">{result.categories.map(c=><li key={c.name}><span>{c.name.replaceAll('_',' ')}</span><b>{c.confidence.toFixed(3)}</b></li>)}</ul>}
+    {result.categories.length > 0 && <ul className="category-list">{result.categories.map(c=><li key={c.name}><span>{c.name.replaceAll('_',' ')}</span><b>{c.confidence === null ? 'Unscored' : c.confidence.toFixed(3)}</b></li>)}</ul>}
     <small>{result.model_version} · {result.processing_time_ms} ms</small><small className="result-id">Result ID {result.id}</small>
   </div>;
 }

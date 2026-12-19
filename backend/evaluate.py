@@ -15,7 +15,7 @@ def main():
             if not line.strip(): continue
             row = json.loads(line)
             result = analyze("text", row["text"])
-            if "could not be completed" in result["explanation"]:
+            if result["status"] == "unavailable":
                 failed += 1
                 continue
             predicted = result["decision"] != "safe"

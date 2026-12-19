@@ -13,7 +13,10 @@ def client(tmp_path, monkeypatch):
                 "categories":[{"name":"toxic","confidence":0.95}] if blocked else [],
                 "explanation":"Test fixture result.","model_version":"test-fixture",
                 "processing_time_ms":1,"status":"completed"}
+    async def fake_async(kind, value):
+        return fake(kind, value)
     monkeypatch.setattr(main, "analyze", fake)
+    monkeypatch.setattr(main, "analyze_async", fake_async)
     with TestClient(main.app) as c:
         yield c
 
@@ -46,3 +49,34 @@ def test_appeal(client):
     result = client.post("/api/v1/moderate/text", json={"text":"blocked fixture"}).json()
     assert client.get("/api/v1/moderation/result/"+result["id"]).json()["id"] == result["id"]
     assert client.post("/api/v1/appeals", json={"result_id":result["id"],"reason":"Please reconsider."}).status_code == 200
+
+def test_history_and_image_compatibility(client, monkeypatch):
+    import io
+    from PIL import Image
+    image = io.BytesIO()
+    Image.new("RGB", (16, 16), "blue").save(image, format="PNG")
+    result = client.post("/api/v1/moderate/image",
+                         files={"file": ("fixture.png", image.getvalue(), "image/png")}).json()
+    assert result["decision"] == "safe"
+    history = client.get("/api/v1/moderation/history").json()
+    assert any(row["id"] == result["id"] for row in history)
+    monkeypatch.setattr(main, "MAX_BYTES", 8)
+    assert client.post("/api/v1/moderate/image",
+                       files={"file": ("fixture.png", image.getvalue(), "image/png")}).status_code == 400
+
+def test_postgres_store_adapter(monkeypatch):
+    import psycopg
+    calls = []
+    class Cursor:
+        def fetchall(self): return [{"id": "fixture"}]
+    class Connection:
+        def execute(self, sql, args):
+            calls.append((sql, args))
+            return Cursor()
+        def commit(self): pass
+        def rollback(self): pass
+        def close(self): pass
+    monkeypatch.setattr(store, "DSN", "fixture")
+    monkeypatch.setattr(psycopg, "connect", lambda *a, **kw: Connection())
+    assert store.execute("SELECT id FROM moderation_results WHERE id=?", ("fixture",), True) == [{"id": "fixture"}]
+    assert calls[0][0].endswith("id=%s")
